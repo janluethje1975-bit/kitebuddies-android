@@ -1,0 +1,53 @@
+name: Kitebuddies Forecast Alarm Cron
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  alarm-cron:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Forecast-Alarme prüfen und Push auslösen
+        env:
+          KB_CRON_SECRET: ${{ secrets.KB_CRON_SECRET }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$KB_CRON_SECRET" ]; then
+            echo "::error::GitHub Secret KB_CRON_SECRET fehlt"
+            exit 1
+          fi
+
+          run_alarm_check() {
+            curl --disable \
+              --fail-with-body \
+              --silent \
+              --show-error \
+              --get \
+              --data-urlencode "key=$KB_CRON_SECRET" \
+              "https://api.kitebuddies-nord.de/alarm/cron.php"
+          }
+
+          if RESPONSE="$(run_alarm_check)"; then
+            :
+          else
+            status=$?
+            # Code 35: TLS handshake failed before the HTTPS request was sent.
+            # Do not retry HTTP errors, timeouts or interrupted responses.
+            if [ "$status" -ne 35 ]; then
+              exit "$status"
+            fi
+            echo "::warning::TLS-Verbindungsaufbau fehlgeschlagen. Einmaliger Neuversuch in 5 Sekunden."
+            sleep 5
+            RESPONSE="$(run_alarm_check)"
+          fi
+
+          echo "Antwort des Kitebuddies Alarmservers:"
+          echo "$RESPONSE"
