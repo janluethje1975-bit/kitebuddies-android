@@ -1,5 +1,4 @@
 name: Kitebuddies Station Learning · 24 Monate
-
 on:
   workflow_dispatch:
     inputs:
@@ -13,111 +12,99 @@ on:
           - stats
   schedule:
     - cron: '17 */3 * * *'
-
 permissions:
   contents: read
-
 concurrency:
   group: kitebuddies-station-learning-v072
   cancel-in-progress: false
-
 jobs:
   station-learning:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     env:
       KB_STATIONS_CRON_KEY: ${{ secrets.KB_STATIONS_CRON_KEY }}
+      KB_OPERATION: ${{ github.event.inputs.operation }}
     steps:
-      - name: Record observed wind and forecast snapshots at reference stations
+      - name: Record and reuse verified reference station history (v0.82 HF2)
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "${KB_STATIONS_CRON_KEY:-}" ]; then
-            echo 'ERROR: Missing KB_STATIONS_CRON_KEY GitHub secret. Add same key to private server config stationsCronKey.'
-            exit 1
-          fi
-          API='https://api.kitebuddies-nord.de/kb-stations-v072.php'
-          operation='${{ github.event.inputs.operation }}'
-          if [ "$operation" = stats ]; then
-            curl -fsS --connect-timeout 5 --max-time 35 \
-              --header "X-KB-Stations-Key: ${KB_STATIONS_CRON_KEY}" \
-              --get --data-urlencode 'action=stats' \
-              --data-urlencode 'latitude=54.300' \
-              --data-urlencode 'longitude=8.603' \
-              --data-urlencode 'country=DE' \
-              "$API" -o "$RUNNER_TEMP/storage.json"
-            python3 - "$RUNNER_TEMP/storage.json" <<'PY'
-          import json,sys
-          x=json.load(open(sys.argv[1],encoding='utf-8'))
-          if not x.get('ok'): raise SystemExit('Server storage status failed: '+str(x.get('error','unknown')))
-          z=x['usage']; print('24-Monats-Lernhistorie:',z['learning']['files'],'Spots,',z['learning']['observationRows'],'Messungen,',z['learning']['forecastRows'],'Forecast-Snapshots')
-          print('Lerndaten:',round(z['learning']['bytes']/1048576,2),'MiB; Cache:',z['cache']['files'],'Dateien /',round(z['cache']['bytes']/1048576,2),'MiB')
-          print('Gesamt:',round(x['totalBytes']/1048576,2),'MiB; Cache-Dateien werden nach 24 Stunden geloescht')
-          PY
-            exit 0
-          fi
-          # Spot coordinates are public. The server locates and verifies nearby actual DWD/DMI stations.
-          # Do not use the public Android weather API token as the cron authentication secret.
-          SPOTS=(
-            '54.300|8.603|DE|SPO-Sued'
-            '54.286|8.651|DE|SPO-Boehl'
-            '54.912|8.300|DE|Sylt-West'
-            '54.7726|8.3001|DE|Sylt-Hoernum'
-            '53.861|8.598|DE|Cuxhaven'
-            '54.4518|11.0688|DE|Fehmarn-Gollendorf'
-            '54.405|11.176|DE|Fehmarn-Wulfen'
-            '54.407|10.224|DE|Laboe'
-            '53.96|10.873|DE|Travemuende'
-            '55.139|8.483|DK|Roemoe-Lakolk'
-          )
-          n=0; failed=0; saved_forecasts=0; active=0
-          for row in "${SPOTS[@]}"; do
-            IFS='|' read -r lat lon country name <<< "$row"
-            printf '%s: ' "$name"
-            if curl -fsS --connect-timeout 5 --max-time 65 \
-               --header "X-KB-Stations-Key: ${KB_STATIONS_CRON_KEY}" \
-               --get \
-               --data-urlencode 'action=collect' \
-               --data-urlencode "latitude=${lat}" \
-               --data-urlencode "longitude=${lon}" \
-               --data-urlencode "country=${country}" \
-               "$API" \
-               -o "$RUNNER_TEMP/station.json"; then
-               if python3 - "$RUNNER_TEMP/station.json" <<'PY'
-          import json,sys
-          with open(sys.argv[1],encoding='utf-8') as f: r=json.load(f)
-          print(r.get('state','?'), 'observation rows',r.get('observationRows','?'),'new forecast samples',r.get('newForecastSamples','?'),r.get('note',''))
-          if not r.get('ok'): sys.exit(2)
-          PY
-               then
-                 n=$((n+1))
-               else
-                 failed=$((failed+1))
-               fi
-            else
-               failed=$((failed+1))
-               echo 'Source unavailable or authorization failed'
-            fi
-            sleep 1
-          done
-          echo "Collection requests completed: ${n}/${#SPOTS[@]}; failed=${failed}"
-          if [ "$n" -eq 0 ]; then
-            echo 'ERROR: No stations collected. Check server secret and data sources.'
-            exit 1
-          fi
-          curl -fsS --connect-timeout 5 --max-time 35 \
-            --header "X-KB-Stations-Key: ${KB_STATIONS_CRON_KEY}" \
-            --get --data-urlencode 'action=stats' \
-            --data-urlencode 'latitude=54.300' \
-            --data-urlencode 'longitude=8.603' \
-            --data-urlencode 'country=DE' \
-            "$API" -o "$RUNNER_TEMP/storage.json"
-          python3 - "$RUNNER_TEMP/storage.json" <<'PY'
-          import json,sys
-          r=json.load(open(sys.argv[1],encoding='utf-8'))
-          if not r.get('ok'): raise SystemExit('Storage stats returned error')
-          u=r['usage']; print('Stored observations:',u['learning']['observationRows'],'forecast snapshots:',u['learning']['forecastRows'])
-          print('24m learning MiB:',round(u['learning']['bytes']/1048576,2),'24h cache MiB:',round(u['cache']['bytes']/1048576,2))
-          if u['learning']['forecastRows']==0:
-              raise SystemExit('ERROR: No forecast snapshots yet. Check private weatherApiUrl and weatherApiToken config on server.')
+          python3 - <<'PY'
+          import json, os, re, sys, time, urllib.parse, urllib.request, datetime
+          BASE='https://api.kitebuddies-nord.de/'
+          KEY=os.environ.get('KB_STATIONS_CRON_KEY','')
+          if len(KEY)<24:
+              sys.exit('ERROR: Missing KB_STATIONS_CRON_KEY GitHub secret.')
+          LEGACY={(54.300,8.603,'DE'),(54.286,8.651,'DE'),(54.912,8.300,'DE'),(54.7726,8.3001,'DE'),(53.861,8.598,'DE'),(54.4518,11.0688,'DE'),(54.405,11.176,'DE'),(54.407,10.224,'DE'),(53.96,10.873,'DE'),(55.139,8.483,'DK')}
+          def read(path,params=None,private=False,timeout=35):
+              url=BASE+path+('?' + urllib.parse.urlencode(params) if params else '')
+              headers={'Accept':'application/json','User-Agent':'KitebuddiesStationLearning/0.82'}
+              if private: headers['X-KB-Stations-Key']=KEY
+              # Never forward credentials to redirects / arbitrary hosts.
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*a,**kw): return None
+              with urllib.request.build_opener(NoRedirect).open(urllib.request.Request(url,headers=headers),timeout=timeout) as r:
+                  return json.loads(r.read(2*1024*1024))
+          def query(p):
+              return {'latitude':p['lat'],'longitude':p['lon'],'country':p['country']}
+          def stats():
+              r=read('kb-stations-v072.php',{'action':'stats','latitude':54.300,'longitude':8.603,'country':'DE'},True)
+              if not r.get('ok'): raise RuntimeError('Storage stats failed')
+              u=r['usage'];print('Stored observations:',u['learning']['observationRows'],'forecast snapshots:',u['learning']['forecastRows'])
+              print('24m learning MiB:',round(u['learning']['bytes']/1048576,2),'cache MiB:',round(u['cache']['bytes']/1048576,2))
+              if u['learning']['forecastRows']==0: raise RuntimeError('No forecast snapshots yet')
+          if os.environ.get('KB_OPERATION')=='stats':
+              stats();sys.exit(0)
+          # Single registry lives on FTP server. Fail before any write if missing or old references removed.
+          registry=read('kb-station-reference-v082.json')
+          if registry.get('version')!='0.82-HF2':sys.exit('ERROR: Upload HF2 reference registry first.')
+          rows=registry.get('referencePoints',[])
+          if not 10<=len(rows)<=60:sys.exit('ERROR: Reference registry bounds invalid.')
+          for p in rows:
+              if not (p['country'] in ('DE','DK') and 50<=float(p['lat'])<=59 and 5<=float(p['lon'])<=16):sys.exit('ERROR: Invalid reference point')
+          old={(float(p['lat']),float(p['lon']),p['country']) for p in rows if p.get('legacy') is True}
+          if old!=LEGACY:sys.exit('ERROR: Historic archive keys changed. Preserve the ten legacy points.')
+          def fresh(value):
+              try:
+                  d=datetime.datetime.fromisoformat(value.replace('Z','+00:00'))
+                  return 0 <= (datetime.datetime.now(datetime.timezone.utc)-d).total_seconds() <= 8*3600
+              except Exception:return False
+          def covered(p):
+              q=query(p)
+              h=read('kb-stations-v072.php',dict(q,action='history',hours=6),timeout=25)
+              st=h.get('station') or {}
+              provider='DMI' if p['country']=='DK' else 'DWD'
+              if not h.get('ok') or st.get('provider')!=provider or not re.fullmatch(r'[A-Za-z0-9._-]{1,48}',str(st.get('id',''))):return False
+              try:
+                  if not 0<=float(st['distanceKm'])<=40:return False
+              except Exception:return False
+              sid=provider+':'+str(st['id'])
+              a=read('kb-station-accuracy-v082.php',dict(q,station=sid),timeout=40)
+              return (a.get('version')=='0.82-HF2' and a.get('stationId')==sid and not a.get('archiveErrors')
+                      and a.get('forecastRows',0)>0 and a.get('observationRows',0)>0
+                      and fresh(a.get('latestObservationAt')) and fresh(a.get('latestForecastIssuedAt')))
+          success=shared=failed=legacy_failed=0
+          for p in sorted(rows,key=lambda x:not x.get('legacy')):
+              name=str(p['name']).replace('\n',' ')[:90]
+              if not p.get('legacy'):
+                  try:
+                      if covered(p):
+                          print(name+': shared verified station history; no duplicate collection');shared+=1;continue
+                  except Exception:
+                      print(name+': shared history check unavailable; trying own collection')
+              try:
+                  r=read('kb-stations-v072.php',dict(query(p),action='collect'),True,65)
+                  state=r.get('state','?')
+                  print(name+':',state,'observation rows',r.get('observationRows','?'),'new forecasts',r.get('newForecastSamples','?'),r.get('note',''))
+                  if not r.get('ok') or (state!='already_collected' and int(r.get('newForecastSamples') or 0)<=0):raise RuntimeError('collection incomplete')
+                  success+=1
+              except Exception:
+                  failed+=1
+                  if p.get('legacy'):legacy_failed+=1
+                  print('::warning::'+name+': collection incomplete or source unavailable')
+              time.sleep(1)
+          print('Collected:',success,'shared:',shared,'failed:',failed,'legacy failed:',legacy_failed)
+          stats()
+          if legacy_failed or success==0:sys.exit('ERROR: Check failed legacy reference stations.')
+          if failed:print('::warning::Some additional reference stations have no successful collection; no values fabricated.')
           PY
