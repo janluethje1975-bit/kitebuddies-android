@@ -1,0 +1,53 @@
+name: Kitebuddies Forecast Archive HF13 (Pilot)
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        description: 'init → stats → collect; cleanup only for HF13'
+        options: [init, stats, collect, cleanup, import-world]
+        default: stats
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: kitebuddies-forecast-archive-hf13
+  cancel-in-progress: false
+jobs:
+  archive:
+    # Automatic runs are inert until explicitly enabled in Repository Variables.
+    if: github.event_name == 'workflow_dispatch' || vars.KB_HF13_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      KB_HF13_CRON: ${{ secrets.KB_HF13_CRON }}
+      OPERATION: ${{ github.event.inputs.operation }}
+    steps:
+      - name: Run one bounded archive operation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY2'
+          import json, os, urllib.request, urllib.error, sys, datetime
+          secret=os.environ.get('KB_HF13_CRON','')
+          if len(secret)<32: sys.exit('Set KB_HF13_CRON GitHub secret (same as server private key).')
+          op=os.environ.get('OPERATION') or 'collect'
+          if op not in ('init','stats','collect','cleanup','import-world'): sys.exit('Invalid operation')
+          def run(op):
+              url='https://api.kitebuddies-nord.de/web-beta/kb-hf13-feedback.php?action='+op
+              req=urllib.request.Request(url,data=b'',headers={'X-KB-HF13-CRON':secret,'Accept':'application/json'},method='POST')
+              try:
+                  with urllib.request.urlopen(req,timeout=45) as r:
+                      result=json.load(r)
+              except urllib.error.HTTPError as e:
+                  sys.exit('HTTP '+str(e.code)+' – check HF13 configuration and server log')
+              except Exception:
+                  sys.exit('Archive operation unavailable or timed out; do not retry immediately.')
+              if not result.get('ok'): sys.exit('HF13 returned an error')
+              # No credentials, coordinates, private spot names or user records in output.
+              print(op, json.dumps(result,ensure_ascii=False))
+          run(op)
+          if op=='collect' and datetime.datetime.now(datetime.timezone.utc).hour==3:
+              run('cleanup')
+          PY2
