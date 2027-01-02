@@ -1,0 +1,50 @@
+name: Kitebuddies v0.86 HF1 - Parkplaetze 1.5 km vorbereiten
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "Fehmarn zuerst oder alle Preset-Spots"
+        type: choice
+        options:
+          - fehmarn
+          - alle
+        default: fehmarn
+      offset:
+        description: "Startindex"
+        default: "0"
+        required: true
+      limit:
+        description: "Maximale Anzahl Spots in diesem Durchlauf"
+        default: "327"
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: kb-v086-parking-prep
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Prepare missing and old 1 km records
+        env:
+          SCOPE: ${{ inputs.scope }}
+          OFFSET: ${{ inputs.offset }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          mkdir -p parking-result
+          input=tools/parking/preset-spots-v086.json
+          if [ "$SCOPE" = fehmarn ]; then input=tools/parking/preset-spots-fehmarn-v086.json; fi
+          node tools/parking/prepare-parking-v086.cjs --input "$input" --offset "$OFFSET" --limit "$LIMIT" --legacy tools/parking/kb-parking-presets-v086.json --existing tools/parking/kb-parking-presets-v086-r1500.json --output parking-result/kb-parking-presets-v086-r1500.json
+      - name: Download catalog and preparation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kitebuddies-v086-HF1-Parkplaetze-r1500
+          path: parking-result/
+          if-no-files-found: warn
