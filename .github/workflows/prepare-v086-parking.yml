@@ -1,0 +1,40 @@
+name: Kitebuddies v0.86 - Preset-Parkplaetze einmalig vorbereiten
+on:
+  workflow_dispatch:
+    inputs:
+      offset:
+        description: "Startindex (0 = zuerst die regionalen Basis-Spots)"
+        default: "0"
+        required: true
+      limit:
+        description: "Anzahl Spots (327 = alle; kleinere Batches z.B. 25)"
+        default: "327"
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: kb-v086-parking-prep
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Prepare missing records only
+        env:
+          OFFSET: ${{ inputs.offset }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          mkdir -p parking-result
+          node tools/parking/prepare-parking-v086.cjs --offset "$OFFSET" --limit "$LIMIT" --existing tools/parking/kb-parking-presets-v086.json --output parking-result/kb-parking-presets-v086.json
+      - name: Download catalog and preparation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kitebuddies-v086-Preset-Parkplaetze
+          path: parking-result/
+          if-no-files-found: warn
